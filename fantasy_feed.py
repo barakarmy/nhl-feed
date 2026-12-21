@@ -48,6 +48,17 @@ def get_json(url, params=None, tries=4):
             r = session.get(url, params=params, timeout=30)
             r.raise_for_status()
             return r.json()
+        except requests.HTTPError as e:
+            kods = e.response.status_code if e.response is not None else 0
+            if 400 <= kods < 500 and kods != 429:              # pieprasījuma kļūda – atkārtot nav jēgas
+                teksts = (e.response.text or "")[:300].replace("\n", " ")
+                print(f"  ! {kods} {url.rsplit('/', 2)[-2:]} – atbilde: {teksts}")
+                raise
+            if i == tries - 1:
+                raise
+            wait = 3 * (i + 1)
+            print(f"  ! {e} - mēģinu vēlreiz pēc {wait}s")
+            time.sleep(wait)
         except requests.RequestException as e:
             if i == tries - 1:
                 raise
@@ -56,20 +67,48 @@ def get_json(url, params=None, tries=4):
             time.sleep(wait)
 
 
-def stats_report(report, cayenne, aggregate):
-    """Nolasa visu atskaiti pa lapām (NHL stats API dod max ~100 rindas vienā pieprasījumā)."""
+# NHL stats API reizēm maina, kādus parametrus pieņem (21.12.2026: 400 Bad Request ar JSON "sort").
+# Tāpēc – vairāki varianti pēc kārtas; pirmais, kas strādā, tiek izmantots.
+SORT_VARIANTS = [
+    ("sort JSON", {"sort": '[{"property":"playerId","direction":"ASC"}]'}),
+    ("sort=playerId", {"sort": "playerId"}),
+    ("bez sort, viss vienā pieprasījumā", {"limit": -1}),
+    ("bez sort, pa lapām", {}),
+]
+
+
+def _stats_pages(report, cayenne, aggregate, extra):
     rows, start = [], 0
     while True:
-        j = get_json(f"{STATS_API}/{report}", {
-            "isAggregate": str(aggregate).lower(), "isGame": "false",
-            "start": start, "limit": PAGE, "cayenneExp": cayenne,
-            "sort": '[{"property":"playerId","direction":"ASC"}]',
-        })
+        params = {"isAggregate": str(aggregate).lower(), "isGame": "false",
+                  "start": start, "limit": PAGE, "cayenneExp": cayenne}
+        params.update(extra)
+        j = get_json(f"{STATS_API}/{report}", params)
         data = j.get("data", [])
         rows += data
+        if params["limit"] == -1:
+            return rows
         start += PAGE
         if not data or start >= j.get("total", 0):
             return rows
+
+
+def stats_report(report, cayenne, aggregate):
+    """Nolasa visu atskaiti (NHL stats API dod max ~100 rindas vienā pieprasījumā). Ja API neņem kādu parametru (400) –
+    mēģina nākamo variantu."""
+    kluda = None
+    for nos, extra in SORT_VARIANTS:
+        try:
+            rows = _stats_pages(report, cayenne, aggregate, extra)
+            if nos != SORT_VARIANTS[0][0]:
+                print(f"  {report}: strādā variants '{nos}' ({len(rows)} rindas)")
+            return list(by_player(rows).values())                # bez dublikātiem (lapas bez kārtošanas)
+        except requests.HTTPError as e:
+            if e.response is not None and e.response.status_code == 400:
+                kluda = e
+                continue
+            raise
+    raise kluda
 
 
 def season_filter(season_id):
