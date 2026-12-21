@@ -154,19 +154,44 @@ _SPELES = {}                                  # (report, season) -> spēļu rind
 
 
 def _speles(report, season_id):
+    """Spēļu rindas (spēlētājs × spēle) – jaunākās vispirms, tikai pēdējās ~LOGU_DIENAS dienas.
+    (21.12.2026) API: bez "sort" → "Unsupported request (PARAM)"; atdod ne vairāk kā 10000 rindu (total=10000) – tāpēc no jaunākās
+    uz vecāko un apstājas, kad sasniegts vecākais vajadzīgais datums. gameTypeId filtru spēļu rindām API neievēro – regulārās
+    sezonas spēles atlasa pēc gameId (2026 02 xxxx)."""
     k = (report, season_id)
     if k not in _SPELES:
-        print(f"  {report}: ielasu spēļu rindas visai sezonai (rezerves variants)...")
-        rows, start = [], 0
-        while True:
-            j = get_json(f"{STATS_API}/{report}", {"isAggregate": "false", "isGame": "true", "start": start, "limit": PAGE,
-                                                    "cayenneExp": season_range(season_id)})
-            data = j.get("data", [])
-            rows += data
-            start += PAGE
-            if not data or start >= j.get("total", 0):
+        print(f"  {report}: ielasu spēļu rindas (jaunākās vispirms)...")
+        robeza = (datetime.now(timezone.utc).date() - timedelta(days=max(WINDOWS + [GOALIE_WINDOW]) + 2)).isoformat()
+        kart = ['[{"property":"gameDate","direction":"DESC"},{"property":"playerId","direction":"ASC"}]',
+                '[{"property":"gameId","direction":"DESC"},{"property":"playerId","direction":"ASC"}]']
+        kluda = None
+        for srt in kart:
+            rows, start = [], 0
+            try:
+                while True:
+                    j = get_json(f"{STATS_API}/{report}", {"isAggregate": "false", "isGame": "true", "start": start, "limit": PAGE,
+                                                            "cayenneExp": season_range(season_id), "sort": srt})
+                    data = j.get("data", [])
+                    rows += data
+                    start += PAGE
+                    if start % 2000 == 0:
+                        print(f"    … {start} rindas, līdz {min((str(r.get('gameDate'))[:10] for r in data), default='?')}")
+                    vecakais = min((str(r.get("gameDate") or "9999")[:10] for r in data), default="0000")
+                    if not data or start >= j.get("total", 0) or start >= 10000 or vecakais < robeza:
+                        break
+                kluda = None
                 break
-        _SPELES[k] = rows
+            except requests.HTTPError as e:
+                kluda = e
+                if e.response is not None and e.response.status_code == 400:
+                    continue
+                raise
+        if kluda is not None:
+            raise kluda
+        tikai_rs = [r for r in rows if str(r.get("gameId") or "")[4:6] in ("02", "")]   # bez pirmssezonas / izslēgšanas spēlēm
+        uniq = {(r.get("playerId"), r.get("gameId"), r.get("gameDate")): r for r in tikai_rs}
+        print(f"  {report}: {len(uniq)} spēļu rindas no {min((str(r.get('gameDate'))[:10] for r in uniq.values()), default='?')}")
+        _SPELES[k] = list(uniq.values())
     return _SPELES[k]
 
 
@@ -209,7 +234,7 @@ def window_report(report, days, today, season_id):
         ("sezona + gameDate", f'gameTypeId=2 and {sez} and gameDate>="{d_from}" and gameDate<="{d_to}"'),
         ("sezona + gameDate ar laiku", f'gameTypeId=2 and {sez} and gameDate>="{d_from} 00:00:00" and gameDate<="{d_to} 23:59:59"'),
     ]
-    for nos, cay in varianti:
+    for nos, cay in ([] if _SPELES.get("_bez_datuma") else varianti):
         try:
             rows = stats_report(report, cay, aggregate=True)
             if nos != varianti[0][0]:
@@ -217,6 +242,8 @@ def window_report(report, days, today, season_id):
             return rows
         except requests.HTTPError as e:
             if e.response is not None and e.response.status_code == 400:
+                if "(GAME_DATE)" in (e.response.text or ""):
+                    _SPELES["_bez_datuma"] = True
                 continue
             raise
     rows = _logs_no_spelem(report, season_id, d_from, d_to)
