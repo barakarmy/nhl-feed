@@ -106,6 +106,8 @@ def stats_report(report, cayenne, aggregate):
         except requests.HTTPError as e:
             if e.response is not None and e.response.status_code == 400:
                 kluda = e
+                if "(SEASON)" in (e.response.text or ""):          # filtra, nevis kārtošanas problēma
+                    break
                 continue
             raise
     raise kluda
@@ -113,6 +115,31 @@ def stats_report(report, cayenne, aggregate):
 
 def season_filter(season_id):
     return f"gameTypeId=2 and seasonId={season_id}"
+
+
+def season_report(report, season_id, today):
+    """Sezonas atskaite. 21.12.2026 NHL stats API sāka atbildēt "Unsupported request (SEASON)" uz seasonId=…,
+    tāpēc – vairāki filtri pēc kārtas; pēdējais – visas sezonas spēles pēc datuma (summa pa visām komandām)."""
+    sak = date(int(str(season_id)[:4]), 9, 1).isoformat()
+    vakar = (today - timedelta(days=1)).isoformat()
+    varianti = [
+        ("seasonId=", season_filter(season_id), False),
+        ("seasonId<= un >=", f"gameTypeId=2 and seasonId<={season_id} and seasonId>={season_id}", False),
+        ("pēc datuma", f'gameTypeId=2 and gameDate>="{sak}" and gameDate<="{vakar}"', True),
+    ]
+    kluda = None
+    for nos, cay, agg in varianti:
+        try:
+            rows = stats_report(report, cay, aggregate=agg)
+            if nos != varianti[0][0]:
+                print(f"  {report}: sezona ar filtru '{nos}' ({len(rows)} rindas)")
+            return rows
+        except requests.HTTPError as e:
+            if e.response is not None and e.response.status_code == 400:
+                kluda = e
+                continue
+            raise
+    raise kluda
 
 
 def window_filter(days, today):
@@ -144,9 +171,8 @@ def last_team(abbrevs):
 # ------------------------------------------------------------------ spēlētāji
 def build_skaters(season_id, today):
     print("Laukuma spēlētāji: sezona...")
-    cay = season_filter(season_id)
-    summ = by_player(stats_report("skater/summary", cay, aggregate=False))
-    real = by_player(stats_report("skater/realtime", cay, aggregate=False))
+    summ = by_player(season_report("skater/summary", season_id, today))
+    real = by_player(season_report("skater/realtime", season_id, today))
 
     windows = {}
     for d in WINDOWS:
@@ -193,7 +219,7 @@ def build_skaters(season_id, today):
 
 def build_goalies(season_id, today):
     print("Vārtsargi...")
-    season = by_player(stats_report("goalie/summary", season_filter(season_id), aggregate=False))
+    season = by_player(season_report("goalie/summary", season_id, today))
     win = by_player(stats_report("goalie/summary", window_filter(GOALIE_WINDOW, today), aggregate=True))
     out = []
     for pid, s in season.items():
